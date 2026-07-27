@@ -91,6 +91,15 @@ Cache invalidated by mtime check on every request.
 - `_process_join_leave(msg)` called on every RCON message, regex-parses join/leave events
 - `_handle_players_api` returns sorted list with online status, total playtime, session count, etc.
 
+### Steam ID Cell (fixed v1.20.64)
+
+`.pl-sid` (Players tab + Banned tab) looked like a link (blue/underline on hover) but only
+copied the ID to clipboard on click — clicking never navigated anywhere, which read as broken.
+`steamIdCell(id)` now renders a real `<a href="https://steamcommunity.com/profiles/<id>"
+target="_blank">` for the ID itself, plus a separate small 📋 icon for copy-to-clipboard (with a
+1s ✓ confirmation). Both stop propagation so they don't trigger the row's own click handler
+(`showPlayerMenu` for online rows, `togglePlayerSessions` for offline rows).
+
 ### Stale Map After Wipe (fixed v1.20.63)
 
 The Map tab never automatically reloaded `/mapimg` after the first load (`loadMapImg()` was
@@ -278,7 +287,7 @@ PYEOF
 
 Also bump `VERSION="x.y.z"` on line 9 and the comment on line 3 of `install.sh`.
 
-Current version: **v1.20.63** (install.sh) / **v1.20.63** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
+Current version: **v1.20.64** (install.sh) / **v1.20.64** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
 
 **Panel runs as `steam`, not root** (systemd unit has `User=steam`, `Group=steam`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` to bind :80 unprivileged). `su root` (via `web.sudo_password`, Fernet-encrypted in `config.json` like RCON passwords) is used only for the handful of things that genuinely need root: `systemctl` start/stop/restart of both services, and editing `/etc/systemd/system/rust-server.service` for seed changes.
 

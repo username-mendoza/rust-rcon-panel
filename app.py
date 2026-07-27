@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.63'
+_APP_VERSION = '1.20.64'
 
 CONFIG = {}
 
@@ -757,8 +757,10 @@ html, body { height: 100%; font-family: 'Consolas','Menlo','Monaco',monospace; b
 .pl-name { font-weight: bold; }
 .pl-row.online .pl-name { color: var(--green); }
 .pl-online-now { color: var(--green); font-weight: bold; }
-.pl-sid { color: var(--dim); font-size: 11px; font-family: monospace; cursor: pointer; }
+.pl-sid, .pl-sid:visited { color: var(--dim); font-size: 11px; font-family: monospace; text-decoration: none; cursor: pointer; }
 .pl-sid:hover { color: var(--blue); text-decoration: underline; }
+.pl-sid-copy { margin-left: 5px; font-size: 10px; opacity: .5; cursor: pointer; }
+.pl-sid-copy:hover { opacity: 1; }
 .pl-ping.g { color: var(--green); }
 .pl-ping.m { color: var(--yellow); }
 .pl-ping.b { color: var(--red); }
@@ -1613,6 +1615,13 @@ function ts(epoch) {
 function esc(s) {
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')
     .replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}
+function steamIdCell(id) {
+  return '<a class="pl-sid" href="https://steamcommunity.com/profiles/'+id+'" target="_blank" rel="noopener" '
+    +'title="Open Steam profile" onclick="event.stopPropagation()">'+esc(id)+'</a>'
+    +'<span class="pl-sid-copy" title="Copy Steam ID" onclick="event.stopPropagation();'
+    +'navigator.clipboard.writeText(\''+id+'\');this.textContent=\'✓\';'
+    +'setTimeout(()=>this.textContent=\'📋\',1000)">📋</span>';
 }
 function autoClass(text) {
   const l = text.toLowerCase();
@@ -2820,7 +2829,7 @@ function renderPlayersTable() {
     tr.innerHTML =
       '<td><span class="pl-dot'+(isOnline?' on':'')+'"></span></td>' +
       '<td class="pl-name">'+esc(p.name)+'</td>' +
-      '<td><span class="pl-sid" title="Click to copy" onclick="event.stopPropagation();navigator.clipboard.writeText(\''+p.id+'\')">'+esc(p.id)+'</span></td>' +
+      '<td>'+steamIdCell(p.id)+'</td>' +
       '<td>'+fmtDuration(totalSecs)+'</td>' +
       '<td>'+p.session_count+'</td>' +
       '<td>'+fmtDate(p.first_seen)+'</td>' +
@@ -2893,7 +2902,7 @@ function renderBannedTab() {
     const knownName = (playersData || []).find(p => p.id === b.steamid)?.name || b.name || '';
     const tr = document.createElement('tr');
     tr.innerHTML =
-      '<td><span class="pl-sid" title="Click to copy" onclick="navigator.clipboard.writeText(\''+b.steamid+'\')" style="cursor:pointer">'+esc(b.steamid)+'</span></td>' +
+      '<td>'+steamIdCell(b.steamid)+'</td>' +
       '<td class="pl-name">'+(knownName ? esc(knownName) : '<span style="color:var(--dim)">Unknown</span>')+'</td>' +
       '<td class="col-reason" style="color:var(--dim)">'+(b.reason ? esc(b.reason) : '')+'</td>' +
       '<td><button class="ban-unban" onclick="unbanPlayer(\''+b.steamid+'\',this)">Unban</button></td>';
