@@ -100,6 +100,58 @@ target="_blank">` for the ID itself, plus a separate small 📋 icon for copy-to
 1s ✓ confirmation). Both stop propagation so they don't trigger the row's own click handler
 (`showPlayerMenu` for online rows, `togglePlayerSessions` for offline rows).
 
+### Oxide Plugin Manager — disabled quarantine, sort, safer ZIP installs (v1.20.65)
+
+**Disabled-plugin quarantine.** When a plugin can't compile/load (e.g. a Rust update breaks its
+API usage), the fix is to move its `.cs` out of `oxide/plugins/` into `oxide/plugins/disabled/`
+so Oxide stops retrying compilation every ~30-90s and spamming the log. `_handle_oxide` now scans
+`_PLUGINS_DISABLED_DIR` (`oxide/plugins/disabled/`) alongside the normal `_PLUGINS_DIR` scan and
+returns those entries with `'disabled': True`. The frontend renders them with a red `.ox-dot`,
+a "Disabled — quarantined..." description, and an **Enable** button (`oxideEnable()` →
+`POST /api/oxide/enable`, `_handle_oxide_enable`) that moves the file back and does
+`oxide.load <name>`. Dedup matters here: a slug already present anywhere directly in
+`_PLUGINS_DIR` (loaded *or* itself sitting there broken/unloaded) suppresses the `disabled/` copy
+of the same name — otherwise a plugin re-uploaded directly to `plugins/` (bypassing Enable) shows
+up twice. Track via `present_slugs = set(loaded_slugs)`, extended with every slug seen in the
+`_PLUGINS_DIR` scan, checked before adding a `disabled/` entry.
+
+**Alphabetical sort.** The "Plugin" column header in the Installed subtab is clickable
+(`oxSortToggle()`), toggling `oxSortAsc` (`null` = server/load order, `true`/`false` = A→Z/Z→A).
+Same `sort-asc`/`sort-desc` CSS class + `::after` arrow convention as the Players table's
+`#pl-table`, mirrored under `#oxide-table`.
+
+**ZIP install — duplicate plugin files.** A ZIP can bundle more than one `.cs` (e.g. separate
+English/Russian builds of the same plugin) — installing all of them loads them as separate,
+conflicting plugins. When `_inspect_upload` finds >1 `type: 'plugin'` file, the confirmation
+modal shows a checkbox per file (`multiPlugin`/`.ox-plugin-select`) instead of installing
+unconditionally; at least one must stay checked. `_handle_oxide_upload`'s reload loop was
+changed to reload only `written_slugs` (files actually written, i.e. not in `skip_set`) instead
+of blindly reloading every `plugin_slugs` the inspect step found — otherwise a deselected
+variant would still get a pointless `oxide.reload` call for a file that was never written.
+
+**ZIP install — loose `.json` at the root.** A ZIP with no `oxide/` folder structure (just a
+loose `.cs` + `.json` side by side) previously had its `.json` silently discarded into a vague
+"skipped N .json files" aggregate warning — no confirmation-screen visibility at all. Now treated
+as the plugin's **data** file (`oxide/data/<slug>.json`) using the accompanying flat `.cs`'s slug
+(pre-scanned into `primary_slug`) rather than the json's own filename — a zip shipped as
+`Sputnik.cs` + `Sputnik_RU.json` must still produce `data/Sputnik.json`, the path the plugin
+actually reads, not `data/Sputnik_RU.json`. Flagged with a `warning` field since it's an inferred
+mapping, not a confirmed one. If more than one loose `.json` resolves to the same destination
+(e.g. an EN/RU pair), they're marked with a shared `group` id; the frontend renders those as a
+required mutually-exclusive radio choice (`groupRows`/`.ox-group-radio`) instead of writing (or
+silently conflict-prompting on) more than one. `existing`-conflict keep/overwrite prompting
+(previously config-only) now also applies to `type: 'data'` files for the same reason — an
+existing data file is just as easy to destructively overwrite as a config.
+
+**Root cause note for future compile breaks:** a Sep 2026 Rust update removed
+`BaseEntity.SetFlag(Flags, bool, bool, bool)` in favor of a networking-free
+`SetFlagLocal(Flags f, bool b, bool recursive = false)`; several third-party plugins
+(BetterScarecrows, Convoy, DesertCrateEvent, SkinBox, Sputnik, TrainHeist) broke simultaneously
+because of it. Confirmed via a throwaway Oxide plugin using `System.Reflection` against the live
+`Assembly-CSharp.dll` rather than guessing — `typeof(Chainsaw).GetMethods(...)` listed the actual
+current method set. Same technique is the reliable way to diagnose the next Facepunch-side API
+break instead of guessing at replacement signatures.
+
 ### Stale Map After Wipe (fixed v1.20.63)
 
 The Map tab never automatically reloaded `/mapimg` after the first load (`loadMapImg()` was
@@ -287,7 +339,7 @@ PYEOF
 
 Also bump `VERSION="x.y.z"` on line 9 and the comment on line 3 of `install.sh`.
 
-Current version: **v1.20.64** (install.sh) / **v1.20.64** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
+Current version: **v1.20.65** (install.sh) / **v1.20.65** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
 
 **Panel runs as `steam`, not root** (systemd unit has `User=steam`, `Group=steam`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` to bind :80 unprivileged). `su root` (via `web.sudo_password`, Fernet-encrypted in `config.json` like RCON passwords) is used only for the handful of things that genuinely need root: `systemctl` start/stop/restart of both services, and editing `/etc/systemd/system/rust-server.service` for seed changes.
 
