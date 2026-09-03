@@ -24,11 +24,13 @@ A self-hosted web management panel for Rust dedicated servers. Single-file Pytho
   - **Give Item** — item list is pulled live from the server (via the companion `RconPanelItems` plugin) when available, falling back to a bundled ~130-item list otherwise
 - **Ban management** — view ban list, unban players with one click
 - **Oxide tab** — full plugin manager:
-  - Lists all plugins — loaded (green) and unloaded/on-disk (grey)
+  - Lists all plugins — loaded (green), unloaded/on-disk (grey), and disabled/quarantined (red)
+  - Click the Plugin column header to sort alphabetically
   - Per-plugin Reload, Unload, and Load buttons; Reload All
   - **Update checker** — queries ServerArmour aggregator for uMod, Codefling, and Chaos plugins; rechecks automatically in the background every 15 minutes once the tab has been opened, so badges are already current next time you switch to it
   - **Auto-update** — one-click download and reload for uMod plugins
-  - **Manual upload** — upload a `.cs` or `.zip`; ZIP shows integrity check modal before writing anything; config file conflicts prompt keep/overwrite per file
+  - **Manual upload** — upload a `.cs` or `.zip`; ZIP shows integrity check modal before writing anything; config **and data** file conflicts prompt keep/overwrite per file; a ZIP bundling multiple plugin files (e.g. separate language builds) requires picking which to install instead of installing all of them
+  - **Disabled plugins** — a plugin quarantined to `oxide/plugins/disabled/` (e.g. after a Rust update breaks it) shows up with a one-click Enable button to move it back and reload once fixed
 - **Server tab** — full server management:
   - **Stats** — FPS, memory, players, queued, entity count, uptime, game time, map name
   - **ConVars** — 26 server variables grouped by category (Identity / Performance / World / Gameplay / Decay / Anti-Hack); bool convars render as toggle switches with instant save

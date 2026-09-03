@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.64'
+_APP_VERSION = '1.20.65'
 
 CONFIG = {}
 
@@ -746,6 +746,8 @@ html, body { height: 100%; font-family: 'Consolas','Menlo','Monaco',monospace; b
 #pl-table th:hover { color: var(--text); }
 #pl-table th.sort-asc::after  { content: ' ▲'; }
 #pl-table th.sort-desc::after { content: ' ▼'; }
+#oxide-table th.sort-asc::after  { content: ' ▲'; }
+#oxide-table th.sort-desc::after { content: ' ▼'; }
 #pl-table td { padding: 6px 10px; border-bottom: 1px solid rgba(46,49,56,.5); vertical-align: middle; }
 .pl-row { cursor: pointer; transition: background .1s; }
 .pl-row:hover td { background: var(--bg3); }
@@ -1039,6 +1041,7 @@ html, body { height: 100%; font-family: 'Consolas','Menlo','Monaco',monospace; b
 #oxide-table tr:hover td { background: var(--bg2); }
 .ox-dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--green); }
 .ox-dot.unloaded { background: var(--dim); }
+.ox-dot.disabled { background: var(--red); }
 .ox-act {
   background: none; border: 1px solid var(--border); color: var(--dim);
   font-family: inherit; font-size: 10px; padding: 2px 7px; border-radius: 3px;
@@ -1378,7 +1381,7 @@ html, body { height: 100%; font-family: 'Consolas','Menlo','Monaco',monospace; b
         <table id="oxide-table">
           <thead><tr>
             <th style="width:14px"></th>
-            <th>Plugin</th>
+            <th id="ox-th-name" onclick="oxSortToggle()" style="cursor:pointer;user-select:none" title="Sort alphabetically">Plugin</th>
             <th>Version</th>
             <th>Author</th>
             <th>Description</th>
@@ -3243,6 +3246,12 @@ function settingsMsg(msg, type) {
 
 // ── Oxide tab ──────────────────────────────────────────────────────────────
 let oxideData = null, oxideCache = 0, oxideUpdates = {}, oxideSubtab = 'installed';
+let oxSortAsc = null;  // null = server/load order, true/false = alphabetical by name
+
+function oxSortToggle() {
+  oxSortAsc = oxSortAsc === true ? false : true;
+  renderOxideTab();
+}
 let oxideAutoTimer = null, oxideCheckInFlight = false;
 
 function switchOxideSubtab(name) {
@@ -3317,7 +3326,15 @@ async function oxideAutoRefresh() {
 function renderOxideTab() {
   if (!oxideData) return;
   $('oxide-version').textContent = oxideData.oxide_version || '';
-  const plugins = oxideData.plugins || [];
+  let plugins = oxideData.plugins || [];
+  if (oxSortAsc !== null) {
+    plugins = [...plugins].sort((a, b) => {
+      const cmp = a.name.toLowerCase() < b.name.toLowerCase() ? -1 : a.name.toLowerCase() > b.name.toLowerCase() ? 1 : 0;
+      return oxSortAsc ? cmp : -cmp;
+    });
+  }
+  const thName = $('ox-th-name');
+  if (thName) thName.className = oxSortAsc === null ? '' : (oxSortAsc ? 'sort-asc' : 'sort-desc');
   const loadedCount = plugins.filter(p => p.loaded !== false).length;
   const totalCount  = plugins.length;
   $('oxide-status-msg').textContent = loadedCount + ' loaded' + (totalCount > loadedCount ? ', ' + (totalCount - loadedCount) + ' unloaded' : '');
@@ -3338,29 +3355,36 @@ function renderOxideTab() {
       }
     }
     let actHtml;
-    if (loaded) {
-      actHtml =
-        `<button class="ox-act" onclick="oxideReload('${slugSafe}')">Reload</button>` +
-        `<button class="ox-act unload" style="margin-left:4px" onclick="oxideUnload('${slugSafe}')">Unload</button>`;
+    if (p.disabled) {
+      actHtml = `<button class="ox-act" onclick="oxideEnable('${slugSafe}')" title="Move back from plugins/disabled/ and load">Enable</button>` +
+        `<button class="ox-act" style="margin-left:4px" onclick="oxideUploadFile('${slugSafe}')" title="Upload a fixed .cs from your PC">&#8657; Upload</button>`;
     } else {
-      actHtml = `<button class="ox-act" onclick="oxideLoad('${slugSafe}')">Load</button>`;
-    }
-    if (upd && upd.found && upd.latest && versionGt(upd.latest, p.version)) {
-      if (upd.download_url) {
-        const dlSafe = (upd.download_url||'').replace(/'/g,"\\'");
-        actHtml += `<button class="ox-act update" style="margin-left:4px" onclick="oxideUpdate('${slugSafe}','${dlSafe}')">&#8593; Update</button>`;
-      } else if (upd.url) {
-        actHtml += `<a class="ox-act ext-link" href="${esc(upd.url)}" target="_blank" style="margin-left:4px" title="${esc(upd.marketplace||'Marketplace')}">&#8599; ${esc(upd.marketplace||'Update')}</a>`;
+      if (loaded) {
+        actHtml =
+          `<button class="ox-act" onclick="oxideReload('${slugSafe}')">Reload</button>` +
+          `<button class="ox-act unload" style="margin-left:4px" onclick="oxideUnload('${slugSafe}')">Unload</button>`;
+      } else {
+        actHtml = `<button class="ox-act" onclick="oxideLoad('${slugSafe}')">Load</button>`;
       }
+      if (upd && upd.found && upd.latest && versionGt(upd.latest, p.version)) {
+        if (upd.download_url) {
+          const dlSafe = (upd.download_url||'').replace(/'/g,"\\'");
+          actHtml += `<button class="ox-act update" style="margin-left:4px" onclick="oxideUpdate('${slugSafe}','${dlSafe}')">&#8593; Update</button>`;
+        } else if (upd.url) {
+          actHtml += `<a class="ox-act ext-link" href="${esc(upd.url)}" target="_blank" style="margin-left:4px" title="${esc(upd.marketplace||'Marketplace')}">&#8599; ${esc(upd.marketplace||'Update')}</a>`;
+        }
+      }
+      actHtml += `<button class="ox-act" style="margin-left:4px" onclick="oxideUploadFile('${slugSafe}')" title="Upload .cs from your PC">&#8657; Upload</button>`;
     }
-    actHtml += `<button class="ox-act" style="margin-left:4px" onclick="oxideUploadFile('${slugSafe}')" title="Upload .cs from your PC">&#8657; Upload</button>`;
     if (!loaded) tr.style.opacity = '0.55';
+    const dotClass = p.disabled ? 'disabled' : (loaded ? '' : 'unloaded');
+    const desc = p.disabled ? 'Disabled — quarantined in plugins/disabled/ (compile or load failure)' : p.description;
     tr.innerHTML =
-      `<td><span class="ox-dot${loaded?'':' unloaded'}"></span></td>` +
+      `<td><span class="ox-dot${dotClass ? ' '+dotClass : ''}"></span></td>` +
       `<td>${esc(p.name)}</td>` +
       `<td>${verHtml}</td>` +
       `<td>${esc(p.author)}</td>` +
-      `<td style="color:var(--dim);font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.description)}</td>` +
+      `<td style="color:var(--dim);font-size:11px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(desc)}</td>` +
       `<td style="white-space:nowrap">${actHtml}</td>`;
     tb.appendChild(tr);
   }
@@ -3397,6 +3421,19 @@ async function oxideLoad(name) {
   try {
     const d = await _oxidePost({action: 'load', plugin: name});
     $('oxide-status-msg').textContent = d.result || (d.ok ? 'Loaded' : (d.error || 'Failed'));
+    setTimeout(() => loadOxideTab(true), 1500);
+  } catch(e) { $('oxide-status-msg').textContent = 'Request failed'; }
+}
+
+async function oxideEnable(name) {
+  $('oxide-status-msg').textContent = 'Enabling ' + name + '…';
+  try {
+    const r = await fetch('/api/oxide/enable', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({name})
+    });
+    const d = await r.json();
+    $('oxide-status-msg').textContent = d.result || (d.ok ? 'Enabled' : (d.error || 'Failed'));
     setTimeout(() => loadOxideTab(true), 1500);
   } catch(e) { $('oxide-status-msg').textContent = 'Request failed'; }
 }
@@ -3451,17 +3488,41 @@ async function oxideHandleFileSelect(input) {
   const overlay = document.createElement('div');
   overlay.id = 'modal-overlay';
   const typeIcon = { plugin: '🔌', config: '⚙', data: '📦', lang: '🌐' };
-  const conflictConfigs = plan.files.filter(f => f.type === 'config' && f.existing);
-  const fileRows = plan.files.map(f => {
+  const groupedFiles = plan.files.filter(f => f.group);
+  const groupIds = [...new Set(groupedFiles.map(f => f.group))];
+  const conflictConfigs = plan.files.filter(f => (f.type === 'config' || f.type === 'data') && f.existing && !f.group);
+  const pluginFiles = plan.files.filter(f => f.type === 'plugin');
+  const multiPlugin = pluginFiles.length > 1;
+  const fileRows = plan.files.filter(f => !f.group).map(f => {
     const icon = typeIcon[f.type] || '📄';
     const warn = f.warning ? ` <span style="color:var(--yellow);font-size:10px">(${esc(f.warning)})</span>` : '';
-    const conflictNote = (f.type === 'config' && f.existing)
+    const conflictNote = ((f.type === 'config' || f.type === 'data') && f.existing)
       ? ` <span style="color:var(--yellow);font-size:10px">(exists — see below)</span>` : '';
+    if (multiPlugin && f.type === 'plugin') {
+      const cbId = 'plugsel_' + f.src.replace(/[^a-zA-Z0-9]/g,'_');
+      return `<div style="padding:3px 0;font-size:12px"><label style="cursor:pointer"><input type="checkbox" class="ox-plugin-select" id="${cbId}" data-src="${esc(f.src)}" checked> ${icon} <span style="color:var(--dim)">${esc(f.src)}</span> → <b>${esc(f.dest)}</b></label>${warn}</div>`;
+    }
     return `<div style="padding:3px 0;font-size:12px">${icon} <span style="color:var(--dim)">${esc(f.src)}</span> → <b>${esc(f.dest)}</b>${warn}${conflictNote}</div>`;
+  }).join('');
+  const multiPluginWarn = multiPlugin
+    ? `<div style="background:var(--bg3);border:1px solid var(--yellow);border-radius:4px;padding:8px 12px;margin-top:8px;font-size:11px;color:var(--yellow)">⚠ This archive contains ${pluginFiles.length} plugin files (e.g. separate language builds) — installing more than one at once will load them as separate, conflicting plugins. Uncheck the ones you don't want above.</div>`
+    : '';
+  const groupRows = groupIds.map(gid => {
+    const members = groupedFiles.filter(f => f.group === gid);
+    const dest = members[0].dest;
+    const opts = members.map(f => `
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;margin-bottom:4px">
+        <input type="radio" name="grp_${gid.replace(/[^a-zA-Z0-9]/g,'_')}" value="${esc(f.src)}" class="ox-group-radio" data-group="${esc(gid)}"> ${esc(f.src)}
+      </label>`).join('');
+    return `
+    <div style="background:var(--bg3);border:1px solid var(--yellow);border-radius:4px;padding:8px 12px;margin-top:8px">
+      <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ ${members.length} files all map to <b>${esc(dest)}</b> (likely language variants) — pick exactly one:</div>
+      ${opts}
+    </div>`;
   }).join('');
   const conflictRows = conflictConfigs.map(f => `
     <div style="background:var(--bg3);border:1px solid var(--yellow);border-radius:4px;padding:8px 12px;margin-top:8px">
-      <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ Config already exists: <b>${esc(f.dest)}</b></div>
+      <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ ${f.type === 'data' ? 'Data file' : 'Config'} already exists: <b>${esc(f.dest)}</b></div>
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;margin-bottom:4px">
         <input type="radio" name="cfg_${f.src.replace(/[^a-zA-Z0-9]/g,'_')}" value="keep" checked> Keep existing (recommended)
       </label>
@@ -3481,6 +3542,8 @@ async function oxideHandleFileSelect(input) {
     <div style="overflow-y:auto;flex:1;min-height:0">
       <div style="margin-bottom:6px;font-size:11px;color:var(--dim)">${plan.files.length} file${plan.files.length!==1?'s':''} will be written:</div>
       <div style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;padding:8px 12px">${fileRows}</div>
+      ${multiPluginWarn}
+      ${groupRows}
       ${conflictRows}
       ${warnRows}
     </div>
@@ -3501,6 +3564,23 @@ async function oxideHandleFileSelect(input) {
         return Array.from(radios).find(r => r.checked)?.value === 'keep';
       })
       .map(f => f.src);
+    // Collect deselected plugin files (e.g. an unwanted language variant)
+    if (multiPlugin) {
+      const deselectedPlugins = Array.from(overlay.querySelectorAll('.ox-plugin-select')).filter(cb => !cb.checked);
+      if (deselectedPlugins.length >= pluginFiles.length) {
+        setMsg('Select at least one plugin file to install');
+        return;
+      }
+      deselectedPlugins.forEach(cb => skipSrcs.push(cb.dataset.src));
+    }
+    // Each mutually-exclusive group (e.g. EN/RU data file pair) must have exactly
+    // one radio picked; every other member of the group gets skipped.
+    for (const gid of groupIds) {
+      const members = groupedFiles.filter(f => f.group === gid);
+      const picked = overlay.querySelector(`input.ox-group-radio[data-group="${gid.replace(/"/g,'\\"')}"]:checked`);
+      if (!picked) { setMsg('Pick one file for each language/version choice above'); return; }
+      members.forEach(f => { if (f.src !== picked.value) skipSrcs.push(f.src); });
+    }
     overlay.remove();
     setMsg('Installing ' + (plan.plugin_slugs||[plan.plugin_slug]).join(', ') + '…');
     const fd2 = new FormData();
@@ -4819,6 +4899,7 @@ async def _handle_connect(req):
 
 
 _PLUGINS_DIR = '/home/steam/rustserver/oxide/plugins'
+_PLUGINS_DISABLED_DIR = os.path.join(_PLUGINS_DIR, 'disabled')
 
 async def _handle_oxide(req):
     if not _rcon_ok:
@@ -4840,12 +4921,37 @@ async def _handle_oxide(req):
 
     def _find_unloaded():
         result = []
+        present_slugs = set(loaded_slugs)  # tracks every slug already shown, from either dir
         try:
             for fname in sorted(os.listdir(_PLUGINS_DIR)):
                 if not fname.endswith('.cs'):
                     continue
                 slug = fname[:-3]
                 if slug in loaded_slugs:
+                    continue
+                present_slugs.add(slug)
+                uc = uc_map.get(slug, {})
+                result.append({
+                    'name':        uc.get('name') or slug,
+                    'slug':        slug,
+                    'version':     uc.get('version', ''),
+                    'author':      uc.get('author', ''),
+                    'description': '',
+                    'loaded':      False,
+                    'disabled':    False,
+                })
+        except Exception:
+            pass
+        try:
+            for fname in sorted(os.listdir(_PLUGINS_DISABLED_DIR)):
+                if not fname.endswith('.cs'):
+                    continue
+                slug = fname[:-3]
+                if slug in present_slugs:
+                    # Stale leftover — a .cs of this name already exists directly in
+                    # oxide/plugins/ (loaded, or itself sitting there unloaded/broken),
+                    # e.g. a re-upload replaced this one instead of using Enable.
+                    # The disabled/ copy is inert either way — don't list it twice.
                     continue
                 uc = uc_map.get(slug, {})
                 result.append({
@@ -4855,6 +4961,7 @@ async def _handle_oxide(req):
                     'author':      uc.get('author', ''),
                     'description': '',
                     'loaded':      False,
+                    'disabled':    True,
                 })
         except Exception:
             pass
@@ -4866,6 +4973,32 @@ async def _handle_oxide(req):
         'oxide_version': _parse_oxide_version(ver_raw),
         'plugins':       loaded + unloaded,
     })
+
+
+async def _handle_oxide_enable(req):
+    """Move a plugin .cs back from oxide/plugins/disabled/ into oxide/plugins/ and load it."""
+    try:
+        d = await req.json()
+    except Exception:
+        return web.json_response({'ok': False, 'error': 'Invalid JSON'}, status=400)
+    name = (d.get('name') or '').strip()
+    if not name or not re.match(r'^\w+$', name):
+        return web.json_response({'ok': False, 'error': 'invalid plugin name'}, status=400)
+    src  = os.path.join(_PLUGINS_DISABLED_DIR, f'{name}.cs')
+    dest = os.path.join(_PLUGINS_DIR, f'{name}.cs')
+    if not os.path.exists(src):
+        return web.json_response({'ok': False, 'error': f'{name}.cs not found in disabled/'}, status=404)
+    if os.path.exists(dest):
+        return web.json_response({'ok': False, 'error': f'{name}.cs already exists in plugins/ — remove it first'}, status=409)
+    try:
+        await asyncio.to_thread(os.replace, src, dest)
+    except Exception as e:
+        return web.json_response({'ok': False, 'error': f'Move failed: {e}'}, status=500)
+    try:
+        result = await _rcon_query(f'oxide.load {name}', timeout=15.0)
+        return web.json_response({'ok': True, 'result': result.strip()})
+    except Exception as e:
+        return web.json_response({'ok': True, 'result': f'Moved OK — load: {e}'})
 
 
 async def _handle_oxide_action(req):
@@ -5046,6 +5179,22 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
 
         _OXIDE_ROOTS = {'plugins', 'config', 'data', 'lang'}
 
+        # Pre-scan: find flat (no-subfolder) .cs entries so a loose .json at the
+        # root can be renamed to match the plugin instead of keeping its own
+        # filename — a zip shipped as "Sputnik.cs" + "Sputnik_RU.json" must still
+        # produce "data/Sputnik.json", the path the plugin actually reads.
+        flat_cs_slugs = []
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            raw_p = info.filename
+            parts_p = raw_p.replace('\\', '/').split('/')
+            if len(parts_p) == 1 and os.path.splitext(parts_p[0])[1].lower() == '.cs':
+                flat_cs_slugs.append(re.sub(r'\.cs$', '', parts_p[0], flags=re.IGNORECASE))
+        primary_slug = flat_cs_slugs[0] if len(flat_cs_slugs) == 1 else None
+
+        flat_json_srcs = []  # collected below to detect multi-candidate data files
+
         for info in zf.infolist():
             if info.is_dir():
                 continue
@@ -5098,8 +5247,32 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
                     continue
                 files.append({'src': raw, 'dest': f'plugins/{entry_slug}.cs', 'type': 'plugin'})
                 cs_slugs.append(entry_slug)
+            elif ext == '.json':
+                # Flat .json at root, packaged alongside the .cs with no oxide folder
+                # structure — plugin authors commonly ship this as the plugin's data
+                # file (config is auto-generated on first load; data usually isn't).
+                # When there's exactly one flat plugin .cs, target its data slot by
+                # name rather than this file's own name — a zip shipped as
+                # "Sputnik.cs" + "Sputnik_RU.json" must still produce
+                # "data/Sputnik.json", the path the plugin actually reads.
+                entry_name = primary_slug or re.sub(r'\.json$', '', name, flags=re.IGNORECASE)
+                dest_path = f'/home/steam/rustserver/oxide/data/{entry_name}.json'
+                flat_json_srcs.append(raw)
+                files.append({'src': raw, 'dest': f'data/{entry_name}.json', 'type': 'data',
+                              'existing': os.path.exists(dest_path),
+                              'warning': f'assumed data file (from {name!r}) — no oxide/ folder structure in ZIP to confirm'})
             else:
                 warnings.append(f'__skip__{ext or "(no ext)"}')  # aggregated below
+
+        if len(flat_json_srcs) > 1:
+            # Multiple loose .json files all resolve to the same data path (e.g. an
+            # English/Russian pair) — they can't all be written, so flag them as a
+            # mutually-exclusive group the user must pick exactly one from, instead
+            # of silently installing (or conflict-prompting on) each independently.
+            group_id = f'data_{primary_slug or "root"}'
+            for f in files:
+                if f['src'] in flat_json_srcs:
+                    f['group'] = group_id
 
     if not cs_slugs:
         return {'ok': False, 'error': 'No valid .cs plugin file found'}
@@ -5174,8 +5347,15 @@ async def _handle_oxide_upload(req):
     except Exception as e:
         return web.json_response({'ok': False, 'error': f'Write failed: {e}'}, status=500)
 
+    # Only reload plugins whose .cs file was actually written — a skipped plugin
+    # entry (e.g. the user deselected a duplicate language variant in a ZIP) must
+    # not be reloaded, since no file was written for it.
+    written_slugs = [
+        re.sub(r'\.cs$', '', os.path.basename(f['dest']), flags=re.IGNORECASE)
+        for f in plan['files'] if f['type'] == 'plugin' and f['src'] not in skip_set
+    ]
     reload_results = []
-    for slug in plan.get('plugin_slugs', [plan['plugin_slug']]):
+    for slug in written_slugs:
         try:
             r = await _rcon_query(f'oxide.reload {slug}', timeout=15.0)
             reload_results.append(r.strip())
@@ -6226,6 +6406,7 @@ def main():
     app.router.add_post('/api/unban',             _handle_unban)
     app.router.add_get('/api/oxide',              _handle_oxide)
     app.router.add_post('/api/oxide/action',      _handle_oxide_action)
+    app.router.add_post('/api/oxide/enable',      _handle_oxide_enable)
     app.router.add_get('/api/oxide/updates',      _handle_oxide_updates)
     app.router.add_post('/api/oxide/update',      _handle_oxide_update)
     app.router.add_post('/api/oxide/inspect',     _handle_oxide_inspect)
