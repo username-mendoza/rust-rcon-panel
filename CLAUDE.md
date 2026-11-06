@@ -2,7 +2,7 @@
 
 ## What This Is
 
-A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`app.py`) using `aiohttp` — serves HTTP, WebSocket, and proxies RCON to the game server. No framework, no build step. Also includes a custom Oxide/uMod C# plugin (`MapRenderer.cs`) that renders the terrain map and underground tunnel network to PNG files.
+A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`app.py`) using `aiohttp` — serves HTTP, WebSocket, and proxies RCON to the game server. No framework, no build step. Also includes two custom Oxide/uMod C# plugins: `MapRenderer.cs` (renders the terrain map and underground tunnel network to PNG files) and `RconPanelItems.cs` (exports the server's live item definitions as JSON for the Give Item modal).
 
 ## Infrastructure
 
@@ -11,8 +11,8 @@ A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`a
 - **Game server RCON**: `ws://192.168.55.20:28016/<rcon-password>` (password encrypted in `profiles.json`)
 - **Panel listens**: `0.0.0.0:80`
 - **HAProxy** fronts the panel (external traffic → panel on port 80)
-- **Service user**: `steam`; must `su root` (sudo_password in config.json) to restart systemd units
-- **Secret key**: `/home/steam/rcon-panel/.secret_key` (root-owned, 600) — used by Fernet to encrypt RCON passwords stored in `profiles.json`
+- **Service user**: `steam`; must `su root` (`web.sudo_password` in config.json) to restart systemd units
+- **Secret key**: `/home/steam/rcon-panel/.secret_key` (600) — used by Fernet to encrypt RCON passwords in `profiles.json` *and* `web.sudo_password` in `config.json`
 
 ## Files
 
@@ -21,22 +21,30 @@ A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`a
   app.py          # Main app — all Python backend + full embedded HTML/CSS/JS
   config.json     # Web config + map settings (no rcon section — stored in profiles.json)
   profiles.json   # RCON connection profiles with Fernet-encrypted passwords
-  install.sh      # Self-contained installer v1.20.46 (embeds app.py + MapRenderer.cs as base64 blobs)
+  install.sh      # Self-contained installer v1.20.65 (embeds app.py + MapRenderer.cs + RconPanelItems.cs as base64 blobs)
   setup.sh        # Installs aiohttp + systemd service (run once)
+  README.md       # User-facing docs (feature list, install, usage)
   static/
     favicon.svg   # Skull icon served at /favicon.svg
+  releases/       # Archived installer builds
   players.json    # Auto-created at runtime — player session history DB
   geoip_cache.json # Auto-created at runtime — ip -> country lookup cache
   chat_log.json   # Auto-created at runtime — persisted in-game chat history (cleared on wipe)
-  .secret_key     # Fernet key (root-owned) for encrypting RCON passwords
+  wipe_history.log # Auto-created at runtime — persistent log of wipe/update background tasks
+  .secret_key     # Fernet key (600) for encrypting RCON passwords + sudo_password
 
 /home/steam/rustserver/oxide/plugins/
-  MapRenderer.cs  # Oxide plugin v1.0.9 — renders surface + underground PNG maps
+  MapRenderer.cs    # Oxide plugin v1.0.11 — renders surface + underground PNG maps
+  RconPanelItems.cs # Oxide plugin v1.0.1 — exports item definitions to data/RconPanel/items.json
+  disabled/         # Quarantine dir for plugins that won't compile (see Oxide Plugin Manager)
 
 /home/steam/rustserver/oxide/data/MapRenderer/
   map.png           # Surface terrain map (1024×1024)
   underground.png   # Underground tunnel network map (1024×1024)
   monuments.json    # Monument positions exported alongside map.png
+
+/home/steam/rustserver/oxide/data/RconPanel/
+  items.json        # [{id, name, category}, ...] — written by RconPanelItems.cs on server init
 ```
 
 ## config.json
@@ -51,10 +59,12 @@ A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`a
 ```
 
 Note: `rcon` section is absent — RCON credentials live in `profiles.json` encrypted with Fernet.
+`web.sudo_password` is also Fernet-encrypted (`enc:` prefix). Optional extras: `web.http_port`
+and a `web.ssl` block (`_build_ssl_ctx()` modes: `none`, `self_signed`, `custom`, `letsencrypt`).
 
 ## Python Backend
 
-`app.py` is ~5800 lines. Version: `_APP_VERSION = '1.20.45'` (line 23). Top section is pure Python; the HTML constant `HTML` contains all frontend code.
+`app.py` is ~6470 lines. Version: `_APP_VERSION = '1.20.65'` (line 24). Top section is pure Python; the HTML constant `HTML` contains all frontend code. Routes are registered in one block near the end (`app.router.add_*`, ~line 6385) — that block is the authoritative route list.
 
 ### API Routes
 
@@ -63,15 +73,81 @@ Note: `rcon` section is absent — RCON credentials live in `profiles.json` encr
 | `GET /` | `_handle_index` | Serve HTML |
 | `GET /favicon.svg` | `_handle_favicon` | Read from `static/favicon.svg` |
 | `GET /ws` | `_handle_ws` | WebSocket — panel↔browser bridge |
-| `GET /api/cfg` | `_handle_api_cfg` | Map config (world_size, seed) |
-| `GET /api/time` | `_handle_time` | Server time + timezone from `/etc/timezone` |
+| `GET /api/cfg` | `_handle_api_cfg` | Map config (world_size, seed) from `config.json` |
+| `GET /api/worldcfg` | `_handle_api_worldcfg` | Live world config (seed, size) from RCON |
+| `GET /api/about` | `_handle_about` | Panel version, python, aiohttp info |
+| `GET /api/monuments` | `_handle_monuments` | Monument list from local file, or upstream panel |
+| `GET /monuments` | `_handle_monuments_public` | Same list, **no auth** — for remote panels using this one as `image_url` source |
+| `GET /api/items` | `_handle_items` | **No auth** — `data/RconPanel/items.json` from `RconPanelItems.cs` |
 | `GET /api/players` | `_handle_players_api` | Full player history from `players.json` |
-| `GET /api/monuments` | `_handle_monuments` | Monument list from local file or RCON |
-| `GET /mapimg` | `_handle_mapimg` | Serve surface map PNG from disk or URL |
-| `GET /mapimg/underground` | `_handle_mapimg_underground` | Serve underground PNG from disk |
+| `GET /api/chat` | `_handle_chat_api` | Persisted chat ring buffer |
+| `GET /mapimg` | `_handle_mapimg` | **No auth** — surface map PNG from disk or URL |
+| `GET /mapimg/underground` | `_handle_mapimg_underground` | **No auth** — underground PNG from disk |
+| `GET /api/mapimg/meta` | `_handle_mapimg_meta` | `{surface_mtime, underground_mtime}` — post-wipe map watch |
 | `GET /api/mapimg/refresh` | `_handle_mapimg_refresh` | Force re-fetch map image from URL |
+| `GET/POST /api/profiles` | `_handle_profiles_get` / `_post` | List / create RCON connection profiles |
+| `DELETE /api/profiles/{id}` | `_handle_profiles_delete` | Delete a profile |
+| `POST /api/connect` | `_handle_connect` | Switch the active RCON connection |
+| `GET /api/ping` | `_handle_ping` | Heartbeat / auth check |
+| `GET /api/bans` | `_handle_bans` | Ban list from RCON |
+| `POST /api/unban` | `_handle_unban` | Unban a player |
+| `GET /api/oxide` | `_handle_oxide` | Oxide version + plugin list (incl. `disabled/` entries) |
+| `POST /api/oxide/action` | `_handle_oxide_action` | reload / unload / load a plugin via RCON |
+| `POST /api/oxide/enable` | `_handle_oxide_enable` | Move a plugin out of `disabled/` and load it |
+| `GET /api/oxide/updates` | `_handle_oxide_updates` | Batch update check (ServerArmour aggregator API) |
+| `POST /api/oxide/update` | `_handle_oxide_update` | Download + install a uMod plugin update |
+| `POST /api/oxide/inspect` | `_handle_oxide_inspect` | Inspect a `.cs` / `.zip` upload before writing |
+| `POST /api/oxide/upload` | `_handle_oxide_upload` | Install an inspected upload |
+| `GET/POST /login` | `_handle_login_get` / `_post` | **No auth** — login page; 10 attempts / IP / 10 min |
+| `GET /logout` | `_handle_logout` | Clear session |
+| `POST /api/settings/password` | `_handle_settings_password` | Change panel password |
+| `GET /api/server/info` | `_handle_server_info` | `serverinfo` JSON + `_GameVersion` + `_OxideVersion` |
+| `GET /api/server/versions` | `_handle_server_versions` | Latest Oxide release from GitHub (cached 1h) |
+| `GET /api/server/convars` | `_handle_server_convars` | `_CONVAR_DEFS` queried concurrently |
+| `POST /api/server/convar` | `_handle_server_convar_set` | Set one convar (must be in `_CONVAR_WRITABLE`) |
+| `GET/POST /api/server/cfg` | `_handle_server_cfg_get` / `_post` | Read / atomically write `server.cfg` |
+| `POST /api/server/action` | `_handle_server_action` | `save` / `gc` / `stop` / `restart` |
+| `POST /api/server/wipe` | `_handle_wipe` | Start map or full wipe as a background task |
+| `GET /api/server/wipe/status` | `_handle_wipe_status` | Poll wipe **or** update progress (shared `_wipe_state`) |
+| `POST /api/server/update` | `_handle_update` | Start the Update Server background task |
+| `GET /api/server/deepsea` | `_handle_deepsea` | Query `deepsea.status` via RCON |
 
-Both `/mapimg` and `/mapimg/underground` are exempt from auth (in the `_auth` middleware allowlist).
+Auth-exempt paths (the `_auth` middleware allowlist, app.py:4217):
+`/login`, `/favicon.svg`, `/mapimg`, `/mapimg/underground`, `/monuments`, `/api/items`.
+
+`_auth` also does CSRF checks: non-GET/HEAD/OPTIONS requests whose `Origin`/`Referer` host
+doesn't match `Host` get 403 (a request with neither header — curl, mobile — is allowed).
+Unauthenticated WebSocket, `/api/*`, and non-GET requests get 401; other GETs redirect to
+`/login`. Sessions are 32-byte random tokens in the `rcon_session` cookie, 24h expiry.
+
+### Naming gotchas (easy to get wrong)
+
+- RCON connection state is **`_rcon_ok`** (bool), not `_rcon_ws` — handlers guard with `if not _rcon_ok`
+- One-shot RCON query helper: **`_rcon_query(cmd, timeout=8.0)`** (app.py:4730)
+- The config dict is **`CONFIG`** (app.py:26), not `_cfg` / `_config` — e.g.
+  `CONFIG.get('web', {}).get('sudo_password', '')`
+
+### Key Backend Helpers (service / wipe / update)
+
+| Helper | Notes |
+|--------|-------|
+| `_find_steamcmd()` | Checks `_STEAMCMD_CANDIDATES` then `shutil.which('steamcmd')`. On this host it resolves to `/home/steam/.local/share/Steam/steamcmd/steamcmd.sh` — **not** `/home/steam/steamcmd/` |
+| `_run_steamcmd_update(log, retries=3)` | Retries transient failures; logs output on error |
+| `_server_is_running()` | `pgrep -x RustDedicated`. Do **not** use `systemctl is-active` — the unit's `Restart=` policy makes it report active when the process is down |
+| `_systemctl_run(cmd, log, timeout=60)` | Wraps any command in `su root` using `CONFIG.web.sudo_password` |
+| `_systemctl_stop_server(log)` | `systemctl stop rust-server` via the above |
+| `_run_wipe_task(wipe_type, seed, opts)` | Background wipe; progress in `_wipe_state`, also appended to `wipe_history.log` (`_WIPE_LOG_FILE`) |
+| `_run_update_task(opts)` | Background update; reuses `_wipe_state` and the same progress UI |
+
+**Update task order** (and why): `server.stop` via RCON → `systemctl stop rust-server` via
+`su root` → poll `pgrep -x RustDedicated` every 2s up to 120s (abort if still alive) → steamcmd
+with a `+quit` warmup run first (establishes the Steam connection) and `HOME=/home/steam` passed
+explicitly (systemd doesn't always set it), then `+app_update 258550` → update Oxide → update
+plugins → `systemctl start rust-server`. If steamcmd fails, the server is started back up with
+the existing files rather than left offline.
+
+`systemctl start rust-server` requires root; `stop` can appear to succeed without it. Both go
+through `_systemctl_run()` so they always have it.
 
 ### Map Image Caching
 
@@ -215,9 +291,15 @@ Key RCON commands and their response formats:
 
 ### Tabs
 
-`TABS = ['console', 'chat', 'map', 'players']`
+`TABS = ['console', 'chat', 'map', 'players', 'oxide', 'server']` (app.py:1584)
 
-`switchTab(name)` toggles `.active` on panel divs. Map tab triggers `initMapIfNeeded()`. Players tab calls `loadPlayersTab()`.
+`switchTab(name)` toggles `.active` on panel divs. Map tab triggers `initMapIfNeeded()`;
+Players tab calls `loadPlayersTab()`; Oxide tab calls `loadOxideTab()`; Server tab calls
+`loadServerTab()`. The active tab is persisted and restored on reload.
+
+Two tabs have subtabs, both sharing the `.pl-stab` CSS class:
+- Players → Online / History / Banned (`switchPlSubtab`)
+- Oxide → Installed / Install New (`switchOxideSubtab`)
 
 ### Map
 
@@ -246,13 +328,45 @@ Key RCON commands and their response formats:
 - `livePlayers` dict updated by `renderPlayers()` (from playerlist poll) — provides real-time ping for Players tab
 - Auto-refresh every 60s when players tab is active
 
+### Oxide Tab
+
+- `loadOxideTab(force)` → `GET /api/oxide`; `oxideAutoRefresh()` re-checks updates periodically
+- `renderOxideTab()` draws `#oxide-table` — loaded plugins, unloaded `.cs` in `plugins/`, and
+  quarantined ones from `plugins/disabled/` (see Oxide Plugin Manager below)
+- Per-row actions: `oxideReload` / `oxideUnload` / `oxideLoad` / `oxideEnable` / `oxideUpdate`
+- Toolbar: `oxideReloadAll()`, `loadOxideTab(true)`, `oxideCheckUpdates()`
+- Install New subtab: drag-drop or file picker (`.cs` / `.zip`) → `oxideHandleFileSelect()` →
+  `POST /api/oxide/inspect` → confirmation modal → `POST /api/oxide/upload`
+- Update count uses `versionGt(u.latest, p.version)`, **not** `!==` — plain inequality caused
+  false positives (e.g. Convoy: installed 2.9.6, the aggregator returns 2.8.1 for convoy-reforged)
+
+### Server Tab
+
+`loadServerTab()` populates four sections, in this order:
+
+1. **Stats** — `GET /api/server/info` + `/api/server/versions` (Oxide update badge; no badge for
+   the game version — Oxide tags track staging, not the public branch)
+2. **Quick Actions** — Save / GC / Stop / Restart via `POST /api/server/action`, Update Server
+   (`POST /api/server/update`), and `showWipeDialog('map'|'full')` → `startWipe()`
+3. **ConVars** — `loadConVars()` → `GET /api/server/convars`; editable ones post to
+   `/api/server/convar`
+4. **server.cfg** — textarea `#srv-cfg-area`, `saveServerCfg()` → `POST /api/server/cfg`
+
+Wipe and update share one progress UI: `pollWipeStatus()` polls `/api/server/wipe/status`
+(backed by the single `_wipe_state`), and a completed wipe also kicks off
+`beginPostWipeMapWatch()` (see Stale Map After Wipe).
+
 ### Give Item Modal
 
 Right-click a player → "Give Item..." → modal with:
-- Search input filtering `RUST_ITEMS` array (~130 items across 10 categories)
+- Items fetched from `GET /api/items` (live `ItemManager` definitions exported by
+  `RconPanelItems.cs`), sorted by category then name. The hardcoded `RUST_ITEMS` array
+  (~130 items, app.py:1891) is only a fallback for when that fetch fails or returns `[]`.
+- Search input filtering by display name or shortname
 - Scrollable `<select>` grouped by category (optgroups)
 - Amount input
-- Executes: `inventory.give <steamid> <shortname> <amount>`
+- Executes: `inventory.giveto "<display_name>" <shortname> <amount>` — **display name, not
+  steamid**; `inventory.give <steamid>` silently does nothing
 
 ### Suppression Logic (onMsg)
 
@@ -262,7 +376,7 @@ Silent poll responses are parsed and swallowed before reaching the console log:
 - JSON object starting with `{` containing `Framerate` key → parsed as serverinfo, suppressed
 - `parseLocations(msg)` returning true → location data, suppressed
 
-## MapRenderer.cs (Oxide Plugin v1.0.9)
+## MapRenderer.cs (Oxide Plugin v1.0.11)
 
 Renders Rust terrain to PNG on:
 - Server init (surface: 30s delay, underground: 40s delay)
@@ -304,6 +418,7 @@ Station detection: `TrainTrackSpline.isStation` (bool field, accessible via refl
 |---------|---------|
 | `maprender.generate` | Force re-render both surface + underground maps |
 | `maprender.debug` | Diagnostic: rail point counts by Y threshold, TrainTrackSpline count/fields, sample positions |
+| `maprender.monumentdebug` | Diagnostic: monument list as detected, for checking tier/label classification |
 
 ### Hooks
 
@@ -314,9 +429,23 @@ Station detection: `TrainTrackSpline.isStation` (bool field, accessible via refl
 
 All `System.Drawing` types fully qualified. PNG writing done off main thread via `ThreadPool.QueueUserWorkItem`.
 
+## RconPanelItems.cs (Oxide Plugin v1.0.1)
+
+38 lines. Walks `ItemManager.GetItemDefinitions()` and writes
+`oxide/data/RconPanel/items.json` as `[{id: shortname, name: displayName.translated,
+category: def.category}, ...]`, falling back to the shortname when there's no translated name.
+
+- `OnServerInitialized()` → `ExportItems()` (runs once per server start)
+- `itempanel.refresh` console/RCON command → re-export (guarded by `arg.IsRcon || arg.IsAdmin`)
+
+The panel serves this file verbatim at `/api/items`, which `openGiveModal()` consumes — so the
+Give Item list always matches the actual installed game/plugin items instead of a stale
+hardcoded array. `_handle_items` derives the path from `map.image_path` (`../../data/RconPanel/
+items.json`), so a changed `image_path` moves where items are read from too.
+
 ## Release Process
 
-After editing `app.py` and/or `MapRenderer.cs`, update `install.sh` blobs:
+After editing `app.py`, `MapRenderer.cs`, and/or `RconPanelItems.cs`, update `install.sh` blobs:
 
 ```python
 python3 - << 'PYEOF'
@@ -387,3 +516,6 @@ for p in profiles:
 | `inventory.giveto "<display_name>" <item> <amt>` | Give item to player (requires display name, not steamid — `inventory.give <steamid>` silently does nothing) |
 | `maprender.generate` | Re-renders surface + underground maps (resets render flags) |
 | `maprender.debug` | Diagnostic output: rail Y-counts, TrainTrackSpline count + field list |
+| `maprender.monumentdebug` | Diagnostic output: detected monuments + classification |
+| `itempanel.refresh` | Re-export `data/RconPanel/items.json` (backs `/api/items`) |
+| `deepsea.status` | Deep Sea plugin status, surfaced by `/api/server/deepsea` |
