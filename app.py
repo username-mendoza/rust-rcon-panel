@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.65'
+_APP_VERSION = '1.20.66'
 
 CONFIG = {}
 
@@ -5247,6 +5247,15 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
                     continue
                 files.append({'src': raw, 'dest': f'plugins/{entry_slug}.cs', 'type': 'plugin'})
                 cs_slugs.append(entry_slug)
+            elif ext == '.json' and len(parts) == 2 and _LANG_CODE_RE.match(parts[0].lower()):
+                # Bare locale folder with no "lang/" wrapper, e.g. a ZIP packaged as
+                # just the contents of oxide/lang/ ("en/Foo.json", "ru/Foo.json", ...).
+                # Must route to lang/<code>/<name>, not fall into the flat-json "assume
+                # data" branch below — that collapsed every locale file onto the same
+                # data/<slug>.json destination and forced a "pick one, likely language
+                # variants" choice, which could silently discard the real data file if
+                # it was swept into that same collision group.
+                files.append({'src': raw, 'dest': f'lang/{"/".join(parts)}', 'type': 'lang'})
             elif ext == '.json':
                 # Flat .json at root, packaged alongside the .cs with no oxide folder
                 # structure — plugin authors commonly ship this as the plugin's data
