@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.66'
+_APP_VERSION = '1.20.67'
 
 CONFIG = {}
 
@@ -3490,10 +3490,12 @@ async function oxideHandleFileSelect(input) {
   const typeIcon = { plugin: '🔌', config: '⚙', data: '📦', lang: '🌐' };
   const groupedFiles = plan.files.filter(f => f.group);
   const groupIds = [...new Set(groupedFiles.map(f => f.group))];
+  const localeFiles = plan.files.filter(f => f.locale_group);
+  const locales = plan.locales || [];
   const conflictConfigs = plan.files.filter(f => (f.type === 'config' || f.type === 'data') && f.existing && !f.group);
   const pluginFiles = plan.files.filter(f => f.type === 'plugin');
   const multiPlugin = pluginFiles.length > 1;
-  const fileRows = plan.files.filter(f => !f.group).map(f => {
+  const fileRows = plan.files.filter(f => !f.group && !f.locale_group).map(f => {
     const icon = typeIcon[f.type] || '📄';
     const warn = f.warning ? ` <span style="color:var(--yellow);font-size:10px">(${esc(f.warning)})</span>` : '';
     const conflictNote = ((f.type === 'config' || f.type === 'data') && f.existing)
@@ -3520,6 +3522,20 @@ async function oxideHandleFileSelect(input) {
       ${opts}
     </div>`;
   }).join('');
+  const localeRows = locales.length > 1 ? (() => {
+    const opts = locales.map((loc, i) => {
+      const count = localeFiles.filter(f => f.locale === loc).length;
+      return `
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;margin-bottom:4px">
+        <input type="radio" name="localeChoice" value="${esc(loc)}" class="ox-locale-radio" ${i===0?'checked':''}> ${esc(loc)} <span style="color:var(--dim)">(${count} files)</span>
+      </label>`;
+    }).join('');
+    return `
+    <div style="background:var(--bg3);border:1px solid var(--yellow);border-radius:4px;padding:8px 12px;margin-top:8px">
+      <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ This archive ships a separate full data set per language (${esc(localeFiles[0].dest.split('/').slice(0,-1).join('/'))}/... etc.) — pick exactly one to install:</div>
+      ${opts}
+    </div>`;
+  })() : '';
   const conflictRows = conflictConfigs.map(f => `
     <div style="background:var(--bg3);border:1px solid var(--yellow);border-radius:4px;padding:8px 12px;margin-top:8px">
       <div style="font-size:11px;color:var(--yellow);margin-bottom:6px">⚠ ${f.type === 'data' ? 'Data file' : 'Config'} already exists: <b>${esc(f.dest)}</b></div>
@@ -3540,10 +3556,11 @@ async function oxideHandleFileSelect(input) {
       <button id="ox-install-x" style="background:none;border:none;color:var(--dim);font-size:18px;cursor:pointer;padding:0 4px;line-height:1" title="Cancel">&times;</button>
     </div>
     <div style="overflow-y:auto;flex:1;min-height:0">
-      <div style="margin-bottom:6px;font-size:11px;color:var(--dim)">${plan.files.length} file${plan.files.length!==1?'s':''} will be written:</div>
+      <div style="margin-bottom:6px;font-size:11px;color:var(--dim)">${plan.files.length - localeFiles.length} file${(plan.files.length - localeFiles.length)!==1?'s':''} will be written${localeFiles.length?', plus whichever language pack you pick below':''}:</div>
       <div style="background:var(--bg3);border:1px solid var(--border);border-radius:4px;padding:8px 12px">${fileRows}</div>
       ${multiPluginWarn}
       ${groupRows}
+      ${localeRows}
       ${conflictRows}
       ${warnRows}
     </div>
@@ -3580,6 +3597,13 @@ async function oxideHandleFileSelect(input) {
       const picked = overlay.querySelector(`input.ox-group-radio[data-group="${gid.replace(/"/g,'\\"')}"]:checked`);
       if (!picked) { setMsg('Pick one file for each language/version choice above'); return; }
       members.forEach(f => { if (f.src !== picked.value) skipSrcs.push(f.src); });
+    }
+    // Locale pack: install every file under the chosen locale, skip every
+    // file under any other locale (they all resolve to the same dest paths).
+    if (locales.length > 1) {
+      const pickedLocale = overlay.querySelector('input.ox-locale-radio:checked')?.value;
+      if (!pickedLocale) { setMsg('Pick a language for the data pack above'); return; }
+      localeFiles.forEach(f => { if (f.locale !== pickedLocale) skipSrcs.push(f.src); });
     }
     overlay.remove();
     setMsg('Installing ' + (plan.plugin_slugs||[plan.plugin_slug]).join(', ') + '…');
@@ -5206,13 +5230,30 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
             parts = raw.replace('\\', '/').split('/')
             name  = parts[-1]
             ext   = os.path.splitext(name)[1].lower()
-            root  = parts[0].lower() if len(parts) > 1 else ''
 
-            if root in _OXIDE_ROOTS:
-                # Oxide directory structure — map directly
-                rel = '/'.join(parts[1:])  # path under the oxide root folder
+            # Find the first path segment that is a real oxide root (plugins/
+            # config/data/lang), looking a few levels deep rather than only at
+            # position 0 — this sees through a wrapper folder: a GitHub-style
+            # repo-name folder, or (common for plugins that ship localized
+            # data, e.g. BetterNpc) a bare locale-code folder wrapping an
+            # entire oxide subtree ("en/data/...", "ru/data/..." — pick one
+            # locale, copy its whole data/ tree into oxide/data/).
+            root_idx = None
+            for i, seg in enumerate(parts[:-1]):
+                if i > 3:
+                    break
+                if seg.lower() in _OXIDE_ROOTS:
+                    root_idx = i
+                    break
+
+            if root_idx is not None:
+                root = parts[root_idx].lower()
+                rel  = '/'.join(parts[root_idx + 1:])  # path under the oxide root folder
                 if not rel:
                     continue
+                wrapper = parts[:root_idx]
+                locale  = wrapper[-1].lower() if wrapper and _LANG_CODE_RE.match(wrapper[-1].lower()) else None
+
                 if root == 'plugins':
                     if ext != '.cs':
                         warnings.append(f'__skip__{ext or "(no ext)"}')
@@ -5225,16 +5266,19 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
                     if b'class ' not in data and b'namespace' not in data:
                         warnings.append(f'Skipped {raw!r}: does not look like a C# plugin')
                         continue
-                    files.append({'src': raw, 'dest': f'plugins/{entry_slug}.cs', 'type': 'plugin'})
+                    f = {'src': raw, 'dest': f'plugins/{entry_slug}.cs', 'type': 'plugin'}
                     cs_slugs.append(entry_slug)
                 elif root == 'config':
                     dest_path = f'/home/steam/rustserver/oxide/config/{rel}'
-                    files.append({'src': raw, 'dest': f'config/{rel}', 'type': 'config',
-                                  'existing': os.path.exists(dest_path)})
+                    f = {'src': raw, 'dest': f'config/{rel}', 'type': 'config',
+                         'existing': os.path.exists(dest_path)}
                 elif root == 'data':
-                    files.append({'src': raw, 'dest': f'data/{rel}', 'type': 'data'})
-                elif root == 'lang':
-                    files.append({'src': raw, 'dest': f'lang/{rel}', 'type': 'lang'})
+                    f = {'src': raw, 'dest': f'data/{rel}', 'type': 'data'}
+                else:  # lang
+                    f = {'src': raw, 'dest': f'lang/{rel}', 'type': 'lang'}
+                if locale:
+                    f['locale'] = locale
+                files.append(f)
             elif ext == '.cs':
                 # Flat .cs at root — still supported
                 entry_slug = re.sub(r'\.cs$', '', name, flags=re.IGNORECASE)
@@ -5274,14 +5318,29 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
                 warnings.append(f'__skip__{ext or "(no ext)"}')  # aggregated below
 
         if len(flat_json_srcs) > 1:
-            # Multiple loose .json files all resolve to the same data path (e.g. an
-            # English/Russian pair) — they can't all be written, so flag them as a
-            # mutually-exclusive group the user must pick exactly one from, instead
-            # of silently installing (or conflict-prompting on) each independently.
-            group_id = f'data_{primary_slug or "root"}'
+            # Multiple loose .json files resolve to the same data path (e.g. an
+            # English/Russian pair) — group by the actual computed dest, not a
+            # single blanket bucket, so unrelated flat .json files (which may
+            # target different dest paths) aren't forced into one false choice.
+            by_dest = {}
             for f in files:
                 if f['src'] in flat_json_srcs:
-                    f['group'] = group_id
+                    by_dest.setdefault(f['dest'], []).append(f)
+            for dest, members in by_dest.items():
+                if len(members) > 1:
+                    group_id = f'data_{dest}'
+                    for f in members:
+                        f['group'] = group_id
+
+        # Files tagged with 'locale' (an "en/data/...", "ru/data/..." style
+        # pack) are mutually exclusive as a whole batch, not per-file: picking
+        # a locale means installing every file under that locale's prefix and
+        # skipping every file under any other locale.
+        locales = sorted({f['locale'] for f in files if f.get('locale')})
+        if len(locales) > 1:
+            for f in files:
+                if f.get('locale'):
+                    f['locale_group'] = 'pack'
 
     if not cs_slugs:
         return {'ok': False, 'error': 'No valid .cs plugin file found'}
@@ -5293,7 +5352,9 @@ def _inspect_upload(slug: str, filename: str, content: bytes) -> dict:
     for ext, count in sorted(skip_counts.items()):
         real_warnings.append(f'Skipped {count} {ext} file{"s" if count > 1 else ""} (not supported)')
 
-    return {'ok': True, 'files': files, 'warnings': real_warnings, 'plugin_slug': cs_slugs[0], 'plugin_slugs': cs_slugs}
+    locales = sorted({f['locale'] for f in files if f.get('locale_group')})
+    return {'ok': True, 'files': files, 'warnings': real_warnings, 'plugin_slug': cs_slugs[0],
+            'plugin_slugs': cs_slugs, 'locales': locales}
 
 
 async def _read_multipart_upload(req):
