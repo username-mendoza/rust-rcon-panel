@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.67'
+_APP_VERSION = '1.20.68'
 
 CONFIG = {}
 
@@ -5063,10 +5063,30 @@ def _load_uc_map() -> dict:
                 'name':        p.get('Name', ''),
                 'version':     p.get('Plugin version', ''),
                 'author':      p.get('Author', ''),
+                'ignore':      bool(p.get('Ignore', False)),
             }
         return result
     except Exception:
         return {}
+
+
+_PAID_PLUGIN_MARKERS = (b'End-User License Agreement',)
+_INFO_VERSION_RE = re.compile(rb'\[Info\(\s*"[^"]*"\s*,\s*"[^"]*"\s*,\s*"([^"]+)"')
+
+def _installed_plugin_info(slug: str) -> dict:
+    """Inspect the installed .cs: {exists, version, paid}.
+    'paid' = commercial (EULA-licensed, e.g. Codefling) build — never overwrite it
+    with a uMod download: the free edition refuses to run over paid data files."""
+    path = os.path.join('/home/steam/rustserver/oxide/plugins', f'{slug}.cs')
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(65536)
+    except OSError:
+        return {'exists': False, 'version': '', 'paid': False}
+    m = _INFO_VERSION_RE.search(head)
+    return {'exists': True,
+            'version': m.group(1).decode('utf-8', 'replace') if m else '',
+            'paid': any(mk in head[:4096] for mk in _PAID_PLUGIN_MARKERS)}
 
 
 async def _handle_oxide_updates(req):
@@ -5113,8 +5133,13 @@ async def _handle_oxide_updates(req):
                 url = best.get('url', '') or page_url
                 # For uMod plugins the download URL is simply {slug}.cs
                 dl  = f'https://umod.org/plugins/{slug}.cs' if mp == 'uMod' else ''
+                inst = await asyncio.to_thread(_installed_plugin_info, slug)
+                protected = inst['paid'] or info.get('ignore', False)
+                if protected:
+                    dl = ''
                 return slug, {'found': True, 'latest': best.get('latestVersion', ''),
-                               'marketplace': mp, 'url': url, 'download_url': dl}
+                               'marketplace': mp, 'url': url, 'download_url': dl,
+                               'protected': protected}
             except Exception:
                 return slug, {'found': False, 'latest': '', 'marketplace': '', 'url': page_url, 'download_url': ''}
 
@@ -5136,6 +5161,11 @@ async def _handle_oxide_update(req):
         return web.json_response({'ok': False, 'error': 'invalid plugin name'}, status=400)
     if not download_url.startswith('https://umod.org/'):
         return web.json_response({'ok': False, 'error': 'only uMod downloads supported'}, status=400)
+    inst = await asyncio.to_thread(_installed_plugin_info, name)
+    if inst['paid']:
+        return web.json_response({'ok': False, 'error': f'{name}.cs is a paid/licensed build — '
+                                  'refusing to overwrite it with the free uMod version. Update it manually.'},
+                                 status=409)
     plugin_path = f'/home/steam/rustserver/oxide/plugins/{name}.cs'
     tmp_path    = plugin_path + '.tmp'
     try:
@@ -6030,7 +6060,11 @@ async def _run_wipe_task(wipe_type: str, seed, opts: dict):
                     async def _check(slug, info):
                         async with sem:
                             url = info.get('url', '')
-                            if not url: return None
+                            if not url or info.get('ignore'): return None
+                            inst = await asyncio.to_thread(_installed_plugin_info, slug)
+                            if inst['paid']:
+                                log(f'Skipping {slug}: paid/licensed build installed', 'info')
+                                return None
                             try:
                                 async with _http_session.get(
                                     f'https://serverarmour.com/api/v3/marketplace/search?plugin={url}',
@@ -6041,7 +6075,8 @@ async def _run_wipe_task(wipe_type: str, seed, opts: dict):
                                 best = d['data'][0]
                                 if best.get('marketplace') != 'uMod': return None
                                 latest = best.get('latestVersion', '')
-                                if _version_gt(latest, info.get('version', '')):
+                                cur = inst['version'] or info.get('version', '')
+                                if _version_gt(latest, cur):
                                     return (slug, f'https://umod.org/plugins/{slug}.cs', latest)
                             except Exception:
                                 return None
@@ -6233,7 +6268,11 @@ async def _run_update_task(opts: dict):
                     async def _check(slug, info):
                         async with sem:
                             url = info.get('url', '')
-                            if not url: return None
+                            if not url or info.get('ignore'): return None
+                            inst = await asyncio.to_thread(_installed_plugin_info, slug)
+                            if inst['paid']:
+                                log(f'Skipping {slug}: paid/licensed build installed', 'info')
+                                return None
                             try:
                                 async with _http_session.get(
                                     f'https://serverarmour.com/api/v3/marketplace/search?plugin={url}',
@@ -6244,7 +6283,8 @@ async def _run_update_task(opts: dict):
                                 best = d['data'][0]
                                 if best.get('marketplace') != 'uMod': return None
                                 latest = best.get('latestVersion', '')
-                                if _version_gt(latest, info.get('version', '')):
+                                cur = inst['version'] or info.get('version', '')
+                                if _version_gt(latest, cur):
                                     return (slug, f'https://umod.org/plugins/{slug}.cs', latest)
                             except Exception:
                                 return None
