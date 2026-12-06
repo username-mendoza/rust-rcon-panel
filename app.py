@@ -21,7 +21,7 @@ from cryptography.fernet import Fernet
 from aiohttp import web, WSMsgType
 import aiohttp
 
-_APP_VERSION = '1.20.68'
+_APP_VERSION = '1.20.69'
 
 CONFIG = {}
 
@@ -3726,8 +3726,7 @@ function renderConVars() {
     if (cv.type === 'bool') {
       const on = ['true','1','yes'].includes((cv.value || '').toLowerCase());
       valHtml = `<label class="cv-toggle">
-        <input type="checkbox" ${on ? 'checked' : ''} ${cv.readonly ? 'disabled' : ''}
-          onchange="toggleConVar(${JSON.stringify(name)}, this.checked)">
+        <input type="checkbox" class="cv-toggle-input" ${on ? 'checked' : ''} ${cv.readonly ? 'disabled' : ''}>
         <span class="cv-toggle-track"><span class="cv-toggle-thumb"></span></span>
       </label>`;
       actHtml = cv.readonly ? `<span class="cv-ro">read-only</span>` : '';
@@ -3735,11 +3734,17 @@ function renderConVars() {
       valHtml = `<span id="cvv-${safe}">${esc(cv.value)}</span>`;
       actHtml = cv.readonly
         ? `<span class="cv-ro">read-only</span>`
-        : `<button class="srv-sm-btn" onclick="startEditConVar(${JSON.stringify(name)})">Edit</button>`;
+        : `<button class="srv-sm-btn cv-edit-btn">Edit</button>`;
     }
     tr.innerHTML = `<td class="cv-name">${esc(name)}</td>
       <td class="cv-val">${valHtml}</td>
       <td class="cv-act">${actHtml}</td>`;
+    // Bind via listeners, not inline attributes: JSON.stringify(name) inside a
+    // double-quoted onclick="" broke the attribute and truncated the handler.
+    const tgl = tr.querySelector('.cv-toggle-input');
+    if (tgl) tgl.addEventListener('change', () => toggleConVar(name, tgl.checked));
+    const eb = tr.querySelector('.cv-edit-btn');
+    if (eb) eb.addEventListener('click', () => startEditConVar(name));
     tbody.appendChild(tr);
   }
 }
@@ -3754,8 +3759,10 @@ function startEditConVar(name) {
   const input = $('cve-' + safe);
   input.focus(); input.select();
   const actTd = valTd.nextElementSibling;
-  actTd.innerHTML = `<button class="srv-sm-btn" onclick="commitConVar(${JSON.stringify(name)})">&#10003;</button>` +
-    `<button class="srv-sm-btn" style="margin-left:4px" onclick="renderConVars()">&#10007;</button>`;
+  actTd.innerHTML = `<button class="srv-sm-btn cv-save-btn">&#10003;</button>` +
+    `<button class="srv-sm-btn cv-cancel-btn" style="margin-left:4px">&#10007;</button>`;
+  actTd.querySelector('.cv-save-btn').addEventListener('click', () => commitConVar(name));
+  actTd.querySelector('.cv-cancel-btn').addEventListener('click', () => renderConVars());
   input.onkeydown = e => {
     if (e.key === 'Enter')  commitConVar(name);
     if (e.key === 'Escape') renderConVars();
@@ -4240,8 +4247,11 @@ async def _auth(request, handler):
         return await handler(request)
     if request.path in ('/login', '/favicon.svg', '/mapimg', '/mapimg/underground', '/monuments', '/api/items'):
         return await handler(request)
-    # CSRF: reject state-changing requests from foreign origins
-    if request.method not in ('GET', 'HEAD', 'OPTIONS'):
+    # CSRF: reject state-changing requests from foreign origins. WebSocket upgrades are
+    # GETs but carry full RCON command access, so they get the same origin check
+    # (browsers always send Origin on a WS handshake).
+    is_ws_upgrade = request.headers.get('Upgrade', '').lower() == 'websocket'
+    if request.method not in ('GET', 'HEAD', 'OPTIONS') or is_ws_upgrade:
         host = request.headers.get('Host', '')
         origin = request.headers.get('Origin', '')
         referer = request.headers.get('Referer', '')
@@ -4264,6 +4274,24 @@ async def _auth(request, handler):
     if is_ws or is_api or request.method != 'GET':
         return web.Response(status=401, body=b'Unauthorized')
     raise web.HTTPFound('/login')
+
+
+def _is_trusted_proxy(addr: str) -> bool:
+    """web.trusted_proxies (list of IPs/CIDRs) in config.json; default loopback + private LAN."""
+    nets = CONFIG.get('web', {}).get('trusted_proxies')
+    if nets is None:
+        nets = ['127.0.0.0/8', '::1/128', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']
+    try:
+        ip = ipaddress.ip_address((addr or '').split('%', 1)[0])
+    except ValueError:
+        return False
+    for n in nets:
+        try:
+            if ip in ipaddress.ip_network(n, strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
 
 
 def _login_servers_html() -> str:
@@ -4300,8 +4328,12 @@ async def _handle_login_post(req):
     # value on every attempt. A reverse proxy appends its own observed peer to the end
     # of the chain, so the last value is the one hop we can trust; if the header is
     # absent, fall back to the direct TCP peer.
+    # Only honour X-Forwarded-For when the TCP peer is a trusted proxy — otherwise a
+    # client reaching the panel directly could set any value and dodge the limit.
+    ip = req.remote or ''
     xff = req.headers.get('X-Forwarded-For', '')
-    ip = xff.rsplit(',', 1)[-1].strip() if xff else (req.remote or '')
+    if xff and _is_trusted_proxy(ip):
+        ip = xff.rsplit(',', 1)[-1].strip() or ip
     now = time.time()
     for stale_ip, times in list(_login_attempts.items()):
         if not any(now - t < 600 for t in times):
@@ -4412,10 +4444,22 @@ async def _recv(ws):
             break
 
 
-async def _send(ws, stop: asyncio.Event):
+def _rcon_enqueue(payload: dict):
+    """Queue an RCON command tagged with the connection config it was issued for."""
+    _rcon_q.put_nowait((_rcon_cfg, payload))
+
+
+async def _send(ws, stop: asyncio.Event, cfg_ref):
     while not stop.is_set():
         try:
-            cmd = await asyncio.wait_for(_rcon_q.get(), timeout=1.0)
+            target, cmd = await asyncio.wait_for(_rcon_q.get(), timeout=1.0)
+            if target is not cfg_ref:
+                # Issued for a different (previous) connection/profile — never forward it
+                # to this server. Fail any waiter instead of letting it time out.
+                fut = _rcon_pending.pop(cmd.get('Identifier'), None)
+                if fut and not fut.done():
+                    fut.set_exception(Exception('RCON connection changed before command was sent'))
+                continue
             if not ws.closed:
                 await ws.send_json(cmd)
         except asyncio.TimeoutError:
@@ -4432,6 +4476,7 @@ async def _rcon_loop():
             _rcon_restart.clear()
             continue
 
+        cfg_ref = _rcon_cfg
         cfg = dict(_rcon_cfg)
         url = cfg.get('url') or f"ws://{cfg['host']}:{cfg['port']}/{cfg['password']}"
 
@@ -4447,7 +4492,7 @@ async def _rcon_loop():
                     _sync_task = asyncio.create_task(_sync_online_players())
                     stop = asyncio.Event()
                     recv_t = asyncio.create_task(_recv(ws))
-                    send_t = asyncio.create_task(_send(ws, stop))
+                    send_t = asyncio.create_task(_send(ws, stop, cfg_ref))
                     restart_t = asyncio.create_task(_rcon_restart.wait())
                     await asyncio.wait([recv_t, send_t, restart_t], return_when=asyncio.FIRST_COMPLETED)
                     stop.set()
@@ -4691,7 +4736,7 @@ async def _handle_ws(req):
                     d = json.loads(msg.data)
                     if d.get('type') == 'command':
                         _msg_id += 1
-                        _rcon_q.put_nowait({
+                        _rcon_enqueue({
                             'Identifier': _msg_id,
                             'Message': str(d.get('command', '')),
                             'Name': 'WebPanel',
@@ -4759,7 +4804,7 @@ async def _rcon_query(cmd: str, timeout: float = 8.0) -> str:
     ident = _msg_id
     fut = asyncio.get_running_loop().create_future()
     _rcon_pending[ident] = fut
-    _rcon_q.put_nowait({'Identifier': ident, 'Message': cmd, 'Name': 'WebPanel'})
+    _rcon_enqueue({'Identifier': ident, 'Message': cmd, 'Name': 'WebPanel'})
     try:
         return await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError:
@@ -5827,13 +5872,36 @@ async def _run_steamcmd_update(log, retries: int = 3) -> bool:
 
 
 def _find_server_identity_dir() -> str:
+    """Resolve the identity dir the server actually runs with.
+
+    Reads +server.identity from the systemd unit (or start.sh). Only when no identity
+    is configured anywhere and exactly one identity dir exists is that dir used —
+    never "first alphabetically", which could pick an old or unrelated world.
+    Raises if the identity can't be determined unambiguously.
+    """
     base = os.path.join(_RUST_DIR, 'server')
-    if os.path.isdir(base):
-        for entry in sorted(os.listdir(base)):
-            path = os.path.join(base, entry)
-            if os.path.isdir(path):
-                return path
-    return os.path.join(base, 'my_server_identity')
+    ident = None
+    for src in (_RUST_SVC_FILE, _RUST_START_SH):
+        try:
+            with open(src) as f:
+                m = re.search(r'[+-]server\.identity\s+"?([^"\s]+)"?', f.read())
+            if m:
+                ident = m.group(1)
+                break
+        except OSError:
+            continue
+    if ident:
+        if '/' in ident or ident in ('.', '..'):
+            raise Exception(f'Refusing suspicious server.identity value: {ident!r}')
+        path = os.path.join(base, ident)
+        if not os.path.isdir(path):
+            raise Exception(f'Identity dir for server.identity "{ident}" not found: {path}')
+        return path
+    dirs = sorted(e for e in os.listdir(base) if os.path.isdir(os.path.join(base, e))) if os.path.isdir(base) else []
+    if len(dirs) == 1:
+        return os.path.join(base, dirs[0])
+    raise Exception(f'Could not determine server identity (no server.identity in {_RUST_SVC_FILE}, '
+                    f'{len(dirs)} identity dirs under {base})')
 
 
 def _do_wipe_files(identity_dir: str, wipe_type: str) -> int:
@@ -5952,6 +6020,103 @@ async def _server_is_running() -> bool:
         return False
 
 
+async def _server_process_state():
+    """True = RustDedicated running, False = confirmed not running, None = check failed.
+
+    Unlike _server_is_running(), a pgrep error/timeout is *not* treated as "stopped" —
+    destructive tasks need positive confirmation before touching files.
+    """
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            'pgrep', '-x', 'RustDedicated',
+            stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+        )
+    except Exception:
+        return None
+    try:
+        await asyncio.wait_for(proc.communicate(), timeout=5)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return None
+    if proc.returncode == 0:
+        return True
+    if proc.returncode == 1:   # pgrep: no process matched
+        return False
+    return None
+
+
+def _rcon_target_is_local() -> bool:
+    """True if the active RCON profile points at this machine (or no profile is set).
+
+    Wipe/update stop the server over RCON but then operate on *local* files and the
+    local rust-server unit — so a remote active profile would stop one server and
+    wipe/update another.
+    """
+    import socket
+    host = (_rcon_cfg or {}).get('host', '')
+    if not host:
+        return True
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:
+        return False
+    addrs = {i[4][0] for i in infos}
+    if not addrs:
+        return False
+    for addr in addrs:
+        ip = ipaddress.ip_address(addr.split('%', 1)[0])
+        if ip.is_loopback:
+            continue
+        fam = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+        try:
+            with socket.socket(fam, socket.SOCK_DGRAM) as sk:
+                sk.bind((addr, 0))   # only succeeds for an address assigned to this host
+        except OSError:
+            return False
+    return True
+
+
+async def _stop_server_confirmed(log) -> bool:
+    """Stop the game server and return True only once it is positively confirmed down."""
+    if not await asyncio.to_thread(_rcon_target_is_local):
+        log(f'Active RCON profile ({(_rcon_cfg or {}).get("host", "?")}) is not this machine — '
+            f'aborting: this task stops the server over RCON but operates on local files', 'err')
+        return False
+    log('Stopping game server…', 'step')
+    if _rcon_ok:
+        try:
+            await _rcon_query('server.stop', timeout=10.0)
+            log('RCON stop sent', 'ok')
+        except Exception as e:
+            log(f'RCON stop: {e}', 'warn')
+    else:
+        log('RCON not connected — server may already be down', 'warn')
+    if not await _systemctl_stop_server(log):
+        # Without a successful unit stop, Restart= may bring the server back mid-task.
+        log('systemctl stop rust-server failed — aborting to avoid data loss', 'err')
+        return False
+    log('Waiting for server to go offline…', 'info')
+    unknown = 0
+    for _i in range(60):
+        await asyncio.sleep(2)
+        st = await _server_process_state()
+        if st is False:
+            log('Server offline', 'ok')
+            return True
+        if st is None:
+            unknown += 1
+            if unknown == 1:
+                log('Process check (pgrep) failed — retrying; will not proceed without confirmation', 'warn')
+    if unknown and unknown == 60:
+        log('Could not confirm the server stopped (pgrep kept failing) — aborting to avoid data loss', 'err')
+    else:
+        log('Server still running after 120 s — aborting to avoid data loss', 'err')
+    return False
+
+
 async def _systemctl_run(cmd: str, log, timeout: int = 60) -> bool:
     import shlex
     sudo_pass = _get_sudo_password()
@@ -5997,25 +6162,17 @@ async def _run_wipe_task(wipe_type: str, seed, opts: dict):
     hdrs = {'User-Agent': f'RconPanel/{_APP_VERSION}'}
 
     try:
-        # 1. Stop server
-        log('Stopping game server…', 'step')
-        if _rcon_ok:
-            try:
-                await _rcon_query('server.stop', timeout=10.0)
-                log('RCON stop sent', 'ok')
-            except Exception as e:
-                log(f'RCON stop: {e}', 'warn')
-        else:
-            log('RCON not connected — server may already be down', 'warn')
-        await _systemctl_stop_server(log)
-        log('Waiting for server to go offline…', 'info')
-        for _i in range(60):
-            await asyncio.sleep(2)
-            if not await _server_is_running():
-                log('Server offline', 'ok')
-                break
-        else:
-            log('Server still running after 120 s — aborting to avoid data loss', 'err')
+        # 0. Resolve the identity dir up front — don't stop anything if we can't tell
+        #    which world to wipe.
+        try:
+            identity_dir = await asyncio.to_thread(_find_server_identity_dir)
+        except Exception as e:
+            log(f'{e} — aborting, nothing was changed', 'err')
+            return
+        log(f'Target identity dir: {identity_dir}', 'info')
+
+        # 1. Stop server (requires positive confirmation it is down)
+        if not await _stop_server_confirmed(log):
             return
 
         # 2. Update Rust
@@ -6109,12 +6266,18 @@ async def _run_wipe_task(wipe_type: str, seed, opts: dict):
         # 5. Wipe files
         label = 'map + blueprint' if wipe_type == 'full' else 'map'
         log(f'Deleting {label} files…', 'step')
+        # Re-confirm right before deleting: steps 2-4 can take minutes.
+        if await _server_process_state() is not False:
+            log('Server is running (or state unknown) right before file deletion — aborting. '
+                'Nothing was deleted; server left as-is.', 'err')
+            return
         try:
-            identity_dir = await asyncio.to_thread(_find_server_identity_dir)
             n = await asyncio.to_thread(_do_wipe_files, identity_dir, wipe_type)
             log(f'Deleted {n} file(s) from {identity_dir}', 'ok')
         except Exception as e:
-            log(f'File deletion failed: {e}', 'err')
+            log(f'File deletion failed: {e} — aborting wipe. Server left STOPPED so the '
+                f'partially-wiped save is not loaded; fix the files and start it manually.', 'err')
+            return
 
         # Clear stale map images (surface + underground) so the old maps aren't shown
         # while the new ones render
@@ -6170,8 +6333,10 @@ async def _run_wipe_task(wipe_type: str, seed, opts: dict):
 
         # 8. Start server
         log('Starting server…', 'step')
-        if await _systemctl_run('systemctl start rust-server', log, timeout=30):
-            log('Server started', 'ok')
+        if not await _systemctl_run('systemctl start rust-server', log, timeout=30):
+            log('Wipe finished but the server FAILED to start — start rust-server manually', 'err')
+            return
+        log('Server started', 'ok')
 
         _wipe_state['ok'] = True
         log(('Full' if wipe_type == 'full' else 'Map') + ' Wipe complete! Verifying in the background — see wipe_history.log / journalctl for confirmation.', 'ok')
@@ -6214,24 +6379,7 @@ async def _run_update_task(opts: dict):
 
     hdrs = {'User-Agent': f'RconPanel/{_APP_VERSION}'}
     try:
-        log('Stopping game server…', 'step')
-        if _rcon_ok:
-            try:
-                await _rcon_query('server.stop', timeout=10.0)
-                log('Stop command sent', 'ok')
-            except Exception as e:
-                log(f'RCON stop: {e}', 'warn')
-        else:
-            log('RCON not connected — server may already be down', 'warn')
-        await _systemctl_stop_server(log)
-        log('Waiting for server to go offline…', 'info')
-        for _i in range(60):
-            await asyncio.sleep(2)
-            if not await _server_is_running():
-                log('Server offline', 'ok')
-                break
-        else:
-            log('Server still running after 120 s — aborting to avoid data loss', 'err')
+        if not await _stop_server_confirmed(log):
             return
 
         if opts.get('update_rust', True):
@@ -6315,8 +6463,10 @@ async def _run_update_task(opts: dict):
                 log(f'Plugin check failed: {e}', 'err')
 
         log('Starting server…', 'step')
-        if await _systemctl_run('systemctl start rust-server', log, timeout=30):
-            log('Server started', 'ok')
+        if not await _systemctl_run('systemctl start rust-server', log, timeout=30):
+            log('Update finished but the server FAILED to start — start rust-server manually', 'err')
+            return
+        log('Server started', 'ok')
 
         _wipe_state['ok'] = True
         log('Update complete!', 'ok')

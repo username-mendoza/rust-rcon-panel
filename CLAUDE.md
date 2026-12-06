@@ -21,7 +21,7 @@ A self-hosted web RCON panel for a Rust dedicated server. Single Python file (`a
   app.py          # Main app — all Python backend + full embedded HTML/CSS/JS
   config.json     # Web config + map settings (no rcon section — stored in profiles.json)
   profiles.json   # RCON connection profiles with Fernet-encrypted passwords
-  install.sh      # Self-contained installer v1.20.65 (embeds app.py + MapRenderer.cs + RconPanelItems.cs as base64 blobs)
+  install.sh      # Self-contained installer v1.20.69 (embeds app.py + MapRenderer.cs + RconPanelItems.cs as base64 blobs)
   setup.sh        # Installs aiohttp + systemd service (run once)
   README.md       # User-facing docs (feature list, install, usage)
   static/
@@ -64,7 +64,7 @@ and a `web.ssl` block (`_build_ssl_ctx()` modes: `none`, `self_signed`, `custom`
 
 ## Python Backend
 
-`app.py` is ~6470 lines. Version: `_APP_VERSION = '1.20.65'` (line 24). Top section is pure Python; the HTML constant `HTML` contains all frontend code. Routes are registered in one block near the end (`app.router.add_*`, ~line 6385) — that block is the authoritative route list.
+`app.py` is ~6470 lines. Version: `_APP_VERSION = '1.20.69'` (line 24). Top section is pure Python; the HTML constant `HTML` contains all frontend code. Routes are registered in one block near the end (`app.router.add_*`, ~line 6385) — that block is the authoritative route list.
 
 ### API Routes
 
@@ -227,6 +227,27 @@ because of it. Confirmed via a throwaway Oxide plugin using `System.Reflection` 
 `Assembly-CSharp.dll` rather than guessing — `typeof(Chainsaw).GetMethods(...)` listed the actual
 current method set. Same technique is the reliable way to diagnose the next Facepunch-side API
 break instead of guessing at replacement signatures.
+
+### Code-review hardening (v1.20.69)
+
+- **Wipe target**: `_find_server_identity_dir()` reads `+server.identity` from the systemd unit
+  (then `start.sh`); falls back only if exactly one identity dir exists, otherwise raises. It is
+  resolved *before* the server is stopped — never "first dir alphabetically".
+- **Confirmed stop**: wipe and update both use `_stop_server_confirmed(log)`. It aborts if the
+  active RCON profile isn't this machine (`_rcon_target_is_local()`: resolve host, loopback or
+  bindable = local), if `systemctl stop` fails, or unless `_server_process_state()` (tri-state:
+  True/False/None) returns a *confirmed* `False`. A pgrep error is `None`, never "stopped".
+  Wipe re-checks right before deleting files. `_server_is_running()` is unchanged for other callers.
+- **Failures are failures**: file deletion error aborts the wipe and leaves the server stopped;
+  a failed `systemctl start` leaves `_wipe_state['ok']` False for both wipe and update.
+- **WebSocket CSRF**: `_auth` applies the Origin/Referer check to WebSocket upgrades too (they're GETs).
+- **RCON queue**: entries are `(cfg_ref, payload)` via `_rcon_enqueue()`; `_send()` drops entries
+  queued for a different `_rcon_cfg` object (every profile switch assigns a new dict) and fails their
+  pending futures, so a command can't reach the server you just switched to.
+- **ConVars UI**: handlers bound with `addEventListener` — never put `JSON.stringify(...)` inside a
+  double-quoted inline `on*=""` attribute.
+- **Login throttle**: `X-Forwarded-For` only honoured when the peer passes `_is_trusted_proxy()`
+  (`web.trusted_proxies` list of IPs/CIDRs in config.json; default loopback + RFC1918/ULA).
 
 ### Stale Map After Wipe (fixed v1.20.63)
 
@@ -468,7 +489,7 @@ PYEOF
 
 Also bump `VERSION="x.y.z"` on line 9 and the comment on line 3 of `install.sh`.
 
-Current version: **v1.20.65** (install.sh) / **v1.20.65** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
+Current version: **v1.20.69** (install.sh) / **v1.20.69** (app.py) / **v1.0.11** (MapRenderer.cs) / **v1.0.1** (RconPanelItems.cs)
 
 **Panel runs as `steam`, not root** (systemd unit has `User=steam`, `Group=steam`, `AmbientCapabilities=CAP_NET_BIND_SERVICE` to bind :80 unprivileged). `su root` (via `web.sudo_password`, Fernet-encrypted in `config.json` like RCON passwords) is used only for the handful of things that genuinely need root: `systemctl` start/stop/restart of both services, and editing `/etc/systemd/system/rust-server.service` for seed changes.
 
